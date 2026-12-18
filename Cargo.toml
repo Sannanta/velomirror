@@ -5,6 +5,7 @@ members = [
     "crates/velomirror-video",
     "crates/velomirror-android",
     "crates/velomirror-ios-airplay",
+    "crates/velomirror-ios-usb",
 ]
 
 [workspace.package]
