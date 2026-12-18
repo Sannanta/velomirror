@@ -10,3 +10,5 @@ Thumbs.db
 .idea/
 scrcpy-server*.jar
 screenshots/
+velomirror-config.json
+velomirror-airplay-id.json

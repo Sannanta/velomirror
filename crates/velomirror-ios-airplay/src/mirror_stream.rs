@@ -1,8 +1,9 @@
-use crate::crypto::MirrorStreamDecryptor;
+use crate::crypto::{MirrorStreamDecryptor, MirrorStreamKeyMaterial};
+use crate::rtsp::AirPlayEventLog;
 use crate::AirPlayError;
 use bytes::Bytes;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -17,9 +18,9 @@ use velomirror_core::{EncodedPacket, VideoCodec};
 /// AirPlay mirroring video stream packet types (128-byte header field at offset 4..6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AirPlayPayloadType {
-    /// Length-prefixed AVCC H.264/HEVC video access unit.
+    /// Length-prefixed AVCC H.264/HEVC video access unit (AES-128-CTR encrypted).
     VideoFrame,
-    /// `AVCDecoderConfigurationRecord` (SPS/PPS + NAL length size).
+    /// `AVCDecoderConfigurationRecord` (SPS/PPS + NAL length size, unencrypted).
     CodecConfig,
     /// Keep-alive heartbeat packet (empty payload).
     Heartbeat,
@@ -76,8 +77,13 @@ pub fn parse_mirror_packet_header(buf: &[u8; 128]) -> AirPlayMirrorHeader {
 }
 
 /// Spawns the AirPlay Screen Mirroring TCP video stream listener (default port 7100).
+///
+/// Reads the latest FairPlay + ECDH + `streamConnectionID` decryption key material prepared
+/// by RTSP `SETUP 2` whenever an iPhone/iPad connects to stream video frames.
 pub fn spawn_mirror_stream_listener(
     port: u16,
+    shared_key: Arc<Mutex<Option<MirrorStreamKeyMaterial>>>,
+    event_log: AirPlayEventLog,
     packet_tx: mpsc::Sender<EncodedPacket>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<Result<(), AirPlayError>> {
@@ -90,12 +96,30 @@ pub fn spawn_mirror_stream_listener(
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, peer)) => {
+                            let _ = stream.set_nodelay(true);
+                            let decryptor = shared_key
+                                .lock()
+                                .ok()
+                                .and_then(|g| *g)
+                                .map(|km| {
+                                    MirrorStreamDecryptor::from_stream_connection(
+                                        &km.eaeskey,
+                                        km.stream_connection_id,
+                                    )
+                                });
+                            event_log.push(format!(
+                                "Video stream connected from {peer} (AES-CTR: {})",
+                                if decryptor.is_some() { "active" } else { "unencrypted" }
+                            ));
                             info!("iOS AirPlay mirroring stream connected from {peer}");
+
                             let tx = packet_tx.clone();
+                            let log_c = event_log.clone();
                             let stop_clone = stop.clone();
                             tokio::spawn(async move {
-                                if let Err(err) = handle_mirror_connection(stream, None, tx, stop_clone).await {
+                                if let Err(err) = handle_mirror_connection(stream, decryptor, log_c.clone(), tx, stop_clone).await {
                                     debug!("AirPlay mirroring stream from {peer} ended: {err}");
+                                    log_c.push(format!("Video stream ended: {err}"));
                                 }
                             });
                         }
@@ -116,17 +140,19 @@ pub fn spawn_mirror_stream_listener(
 pub async fn handle_mirror_connection(
     mut stream: TcpStream,
     mut decryptor: Option<MirrorStreamDecryptor>,
+    event_log: AirPlayEventLog,
     packet_tx: mpsc::Sender<EncodedPacket>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), AirPlayError> {
     let mut header_buf = [0u8; 128];
     let mut nal_length_size = 4usize;
+    let mut frame_count: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         stream.read_exact(&mut header_buf).await?;
         let hdr = parse_mirror_packet_header(&header_buf);
 
-        if hdr.payload_size > 16 * 1024 * 1024 {
+        if hdr.payload_size > 32 * 1024 * 1024 {
             return Err(AirPlayError::Rtsp(format!(
                 "AirPlay mirroring payload too large: {}",
                 hdr.payload_size
@@ -142,10 +168,13 @@ pub async fn handle_mirror_connection(
             AirPlayPayloadType::CodecConfig => {
                 let parsed = parse_avcc_config(&payload)?;
                 nal_length_size = parsed.nal_length_size;
-                info!(
-                    "AirPlay codec config received: {}x{} (NAL len prefix {}B)",
+                let msg = format!(
+                    "iOS video config: {}x{} (NAL prefix {}B)",
                     hdr.width_source as u32, hdr.height_source as u32, nal_length_size
                 );
+                info!("{msg}");
+                event_log.push(msg);
+
                 let pkt = EncodedPacket {
                     codec: VideoCodec::H264,
                     pts_us: ntp_to_micros(hdr.ntp_timestamp),
@@ -162,8 +191,22 @@ pub async fn handle_mirror_connection(
                 if let Some(dec) = decryptor.as_mut() {
                     dec.decrypt_in_place(&mut payload);
                 }
-                let annex_b = avcc_packet_to_annex_b(&payload, nal_length_size)?;
+                let annex_b = match avcc_packet_to_annex_b(&payload, nal_length_size) {
+                    Ok(buf) => buf,
+                    Err(err) => {
+                        warn!("AirPlay AVCC parse warning (frame #{frame_count}): {err}");
+                        if frame_count == 0 {
+                            event_log.push(format!("Decryption/AVCC parse error: {err}"));
+                        }
+                        continue;
+                    }
+                };
                 let is_keyframe = h264_contains_idr(&annex_b);
+                frame_count += 1;
+                if frame_count == 1 {
+                    event_log.push("First iOS video frame decrypted & sent to GPU!".into());
+                }
+
                 let pkt = EncodedPacket {
                     codec: VideoCodec::H264,
                     pts_us: ntp_to_micros(hdr.ntp_timestamp),

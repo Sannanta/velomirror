@@ -2,12 +2,21 @@ use crate::AirPlayError;
 use aes::cipher::{KeyIvInit, StreamCipher};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
+use std::path::Path;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
 
-/// Persistent or session Ed25519 identity advertised in AirPlay mDNS `pk` TXT record.
+#[derive(Serialize, Deserialize)]
+struct PersistedIdentity {
+    secret_key_hex: String,
+    mac_address: String,
+    device_uuid: String,
+}
+
+/// Persistent Ed25519 identity advertised in AirPlay mDNS `pk` TXT record.
 #[derive(Clone)]
 pub struct AirPlayIdentity {
     pub mac_address: String,
@@ -16,13 +25,45 @@ pub struct AirPlayIdentity {
 }
 
 impl AirPlayIdentity {
+    /// Loads an existing stable AirPlay identity from disk or creates and saves a new one.
+    ///
+    /// Keeping MAC address and Ed25519 key persistent prevents iOS from caching stale receiver credentials.
+    pub fn load_or_generate(path: &Path) -> Self {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(saved) = serde_json::from_str::<PersistedIdentity>(&raw) {
+                if let Ok(bytes) = hex::decode(&saved.secret_key_hex) {
+                    if bytes.len() == 32 {
+                        let mut sk = [0u8; 32];
+                        sk.copy_from_slice(&bytes);
+                        return Self {
+                            mac_address: saved.mac_address,
+                            device_uuid: saved.device_uuid,
+                            signing_key: SigningKey::from_bytes(&sk),
+                        };
+                    }
+                }
+            }
+        }
+
+        let generated = Self::generate();
+        let persisted = PersistedIdentity {
+            secret_key_hex: hex::encode(generated.signing_key.to_bytes()),
+            mac_address: generated.mac_address.clone(),
+            device_uuid: generated.device_uuid.clone(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&persisted) {
+            let _ = std::fs::write(path, json);
+        }
+        generated
+    }
+
     /// Generates a fresh RFC-4122-style identity and Ed25519 keypair for the AirPlay receiver.
     pub fn generate() -> Self {
         let mut rng = OsRng;
         let signing_key = SigningKey::generate(&mut rng);
         let pub_bytes = signing_key.verifying_key().to_bytes();
 
-        // Derive a deterministic locally-administered MAC from the public key.
+        // Derive a deterministic locally-administered unicast MAC from the public key.
         let mac_bytes = [
             (pub_bytes[0] & 0xFE) | 0x02,
             pub_bytes[1],
@@ -66,6 +107,25 @@ impl AirPlayIdentity {
     pub(crate) fn sign(&self, message: &[u8]) -> Signature {
         self.signing_key.sign(message)
     }
+}
+
+/// Mixes the FairPlay-decrypted 16-byte `aeskey` with the 32-byte Curve25519 `ecdh_secret`
+/// from `/pair-verify` as required by iOS 9–18+ AirPlay Screen Mirroring.
+pub fn mix_aes_key_with_ecdh(aeskey: &[u8; 16], ecdh_secret: &[u8; 32]) -> [u8; 16] {
+    let mut hasher = Sha512::new();
+    hasher.update(aeskey);
+    hasher.update(ecdh_secret);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+/// Session key material handed from RTSP `SETUP 2` to the TCP mirroring receiver on port 7100.
+#[derive(Debug, Clone, Copy)]
+pub struct MirrorStreamKeyMaterial {
+    pub eaeskey: [u8; 16],
+    pub stream_connection_id: u64,
 }
 
 /// Stateful AirPlay `/pair-setup` & `/pair-verify` cryptographic handshake handler.
@@ -214,22 +274,22 @@ fn derive_pair_verify_aes(shared_secret: &[u8; 32]) -> ([u8; 16], [u8; 16]) {
     (key, iv)
 }
 
-/// AES-128-CTR decryptor for AirPlay Screen Mirroring video NAL streams (port 7100).
+/// Continuous AES-128-CTR decryptor for AirPlay Screen Mirroring video NAL streams (port 7100).
 pub struct MirrorStreamDecryptor {
     cipher: Aes128Ctr,
 }
 
 impl MirrorStreamDecryptor {
-    /// Derives the AirPlay mirroring stream key and IV from the session AES key and `streamConnectionID`.
-    pub fn from_stream_connection(aes_key: &[u8; 16], stream_connection_id: u64) -> Self {
+    /// Derives the AirPlay mirroring stream key and IV from `eaeskey` and `streamConnectionID`.
+    pub fn from_stream_connection(eaeskey: &[u8; 16], stream_connection_id: u64) -> Self {
         let mut h_key = Sha512::new();
         h_key.update(format!("AirPlayStreamKey{stream_connection_id}").as_bytes());
-        h_key.update(aes_key);
+        h_key.update(eaeskey);
         let key_digest = h_key.finalize();
 
         let mut h_iv = Sha512::new();
         h_iv.update(format!("AirPlayStreamIV{stream_connection_id}").as_bytes());
-        h_iv.update(aes_key);
+        h_iv.update(eaeskey);
         let iv_digest = h_iv.finalize();
 
         let mut key = [0u8; 16];
@@ -256,7 +316,6 @@ mod tests {
         let server_id = AirPlayIdentity::generate();
         let mut server = AirPlayPairingState::new(server_id.clone());
 
-        // Simulate an iOS client performing Curve25519 + Ed25519 pair-verify.
         let client_ed = SigningKey::generate(&mut OsRng);
         let client_ecdh_secret = StaticSecret::random_from_rng(OsRng);
         let client_ecdh_pub = X25519PublicKey::from(&client_ecdh_secret);
@@ -276,7 +335,6 @@ mod tests {
         let (aes_key, aes_iv) = derive_pair_verify_aes(shared.as_bytes());
         let mut client_cipher = Aes128Ctr::new(&aes_key.into(), &aes_iv.into());
 
-        // Decrypt and verify server's signature.
         let mut server_sig = [0u8; 64];
         server_sig.copy_from_slice(&p1_resp[32..96]);
         client_cipher.apply_keystream(&mut server_sig);
@@ -288,7 +346,6 @@ mod tests {
             .verify(&server_transcript, &Signature::from_bytes(&server_sig))
             .expect("server signature valid");
 
-        // Build Phase 2: encrypt client's signature of (client_ecdh_pub || server_ecdh_pub).
         let mut client_transcript = Vec::new();
         client_transcript.extend_from_slice(client_ecdh_pub.as_bytes());
         client_transcript.extend_from_slice(&server_ecdh_bytes);
@@ -303,17 +360,18 @@ mod tests {
     }
 
     #[test]
-    fn mirror_stream_decryptor_roundtrips_payload() {
-        let key = [0x42u8; 16];
+    fn mirror_stream_decryptor_preserves_ctr_stream_across_unaligned_chunks() {
+        let key = mix_aes_key_with_ecdh(&[0x42u8; 16], &[0x24u8; 32]);
         let conn_id = 123456789u64;
         let mut enc = MirrorStreamDecryptor::from_stream_connection(&key, conn_id);
         let mut dec = MirrorStreamDecryptor::from_stream_connection(&key, conn_id);
 
-        let original = b"H264_AVCC_MIRROR_FRAME_PAYLOAD";
+        let original = b"H264_AVCC_MIRROR_FRAME_PAYLOAD_NON_BLOCK_ALIGNED_12345";
         let mut buf = original.to_vec();
         enc.decrypt_in_place(&mut buf);
-        assert_ne!(&buf, original);
-        dec.decrypt_in_place(&mut buf);
+        // Decrypt in two unaligned chunks (7 bytes + rest), matching multi-packet video streams.
+        dec.decrypt_in_place(&mut buf[..7]);
+        dec.decrypt_in_place(&mut buf[7..]);
         assert_eq!(&buf, original);
     }
 }

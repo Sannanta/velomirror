@@ -3215,6 +3215,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "bytes",
+ "cc",
  "ctr",
  "ed25519-dalek",
  "hex",
@@ -3222,6 +3223,8 @@ dependencies = [
  "mdns-sd",
  "plist",
  "rand",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror 2.0.21",
  "tokio",

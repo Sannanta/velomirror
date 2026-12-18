@@ -1,15 +1,27 @@
 pub mod crypto;
+pub mod fairplay;
 pub mod mdns;
 pub mod mirror_stream;
+pub mod ntp;
 pub mod rtsp;
 
-pub use crypto::{AirPlayIdentity, AirPlayPairingState, MirrorStreamDecryptor};
-pub use mdns::{AirPlayAdvertiser, AirPlayAdvertiserConfig};
+pub use crypto::{
+    mix_aes_key_with_ecdh, AirPlayIdentity, AirPlayPairingState, MirrorStreamDecryptor,
+    MirrorStreamKeyMaterial,
+};
+pub use fairplay::FairPlayState;
+pub use mdns::{
+    build_airplay_txt_wire, build_raop_txt_wire, detect_lan_ipv4_addrs, AirPlayAdvertiser,
+    AirPlayAdvertiserConfig,
+};
 pub use mirror_stream::{
     parse_mirror_packet_header, spawn_mirror_stream_listener, AirPlayMirrorHeader,
     AirPlayPayloadType,
 };
-pub use rtsp::{build_info_plist, spawn_airplay_receiver, AirPlayReceiverHandle};
+pub use ntp::spawn_ntp_timing_server;
+pub use rtsp::{
+    build_info_plist, spawn_airplay_receiver, AirPlayEventLog, AirPlayReceiverHandle,
+};
 
 use thiserror::Error;
 
