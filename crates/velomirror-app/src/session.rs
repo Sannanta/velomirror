@@ -245,7 +245,7 @@ impl SessionManager {
         });
     }
 
-    /// Starts or stops the built-in iOS AirPlay Screen Mirroring receiver (mDNS + RTSP + Video :7100).
+    /// Starts or stops the built-in iOS AirPlay Screen Mirroring receiver (mDNS + RTSP + Video :7100 + NTP).
     pub fn toggle_airplay_receiver(&mut self, config: &MirrorConfig) {
         if let Some(handle) = self.airplay_handle.take() {
             handle.stop();
@@ -271,13 +271,19 @@ impl SessionManager {
         let rtsp_port = config.airplay_rtsp_port;
         let mirror_port = config.airplay_mirror_port;
 
-        let res = self
-            .rt
-            .block_on(async move { spawn_airplay_receiver(name, rtsp_port, mirror_port, pkt_tx) });
+        let res = self.rt.block_on(async move {
+            spawn_airplay_receiver(name, rtsp_port, mirror_port, pkt_tx).await
+        });
 
         match res {
             Ok(handle) => {
                 let display = handle.display_name.clone();
+                let timing_port = handle.timing_port;
+                let ips = if handle.advertised_ips.is_empty() {
+                    "LAN".to_string()
+                } else {
+                    handle.advertised_ips.join(", ")
+                };
                 self.airplay_handle = Some(handle);
                 if let Ok(mut s) = self.status.lock() {
                     s.airplay_running = true;
@@ -287,7 +293,7 @@ impl SessionManager {
                         mode: ConnectionMode::AirPlay,
                     };
                     s.last_message = format!(
-                        "AirPlay Receiver `{display}` active (RTSP :{rtsp_port}, Video :{mirror_port}). On iPhone/iPad open Control Center -> Screen Mirroring."
+                        "AirPlay `{display}` active on {ips} (RTSP :{rtsp_port}, Video :{mirror_port}, NTP :{timing_port})."
                     );
                 }
             }
@@ -298,6 +304,47 @@ impl SessionManager {
                     s.last_message = format!("Failed to start AirPlay Receiver: {err}");
                 }
             }
+        }
+    }
+
+    /// Returns recent live AirPlay handshake/stream log lines when the receiver is active.
+    pub fn airplay_logs(&self) -> Vec<String> {
+        self.airplay_handle
+            .as_ref()
+            .map(|h| h.event_log.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Returns advertised LAN IPv4 addresses and bound NTP port when AirPlay is active.
+    pub fn airplay_endpoints(&self) -> Option<(Vec<String>, u16)> {
+        self.airplay_handle
+            .as_ref()
+            .map(|h| (h.advertised_ips.clone(), h.timing_port))
+    }
+
+    /// Prompts Windows UAC to add an inbound Windows Defender Firewall rule allowing `velomirror.exe`
+    /// on both Private and Public Wi-Fi networks so iPhone AirPlay connections aren't silently blocked.
+    pub fn allow_windows_firewall(&self) -> String {
+        #[cfg(target_os = "windows")]
+        {
+            let Ok(exe) = std::env::current_exe() else {
+                return "Could not determine velomirror.exe path.".into();
+            };
+            let exe_str = exe.to_string_lossy();
+            let ps_script = format!(
+                "$cmd = 'netsh advfirewall firewall delete rule name=\"VeloMirror AirPlay\" & netsh advfirewall firewall add rule name=\"VeloMirror AirPlay\" dir=in action=allow program=\"{exe_str}\" enable=yes profile=any'; Start-Process cmd -Verb RunAs -ArgumentList '/c', $cmd"
+            );
+            match std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+                .spawn()
+            {
+                Ok(_) => "Requested Windows UAC permission to allow VeloMirror in Firewall.".into(),
+                Err(e) => format!("Failed to launch Firewall prompt: {e}"),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            "Windows Firewall rule helper is only needed on Windows 10/11.".into()
         }
     }
 

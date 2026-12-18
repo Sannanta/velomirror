@@ -250,26 +250,59 @@ impl eframe::App for VeloMirrorApp {
                             ui.text_edit_singleline(&mut self.config.airplay_name);
                         });
                         ui.add_space(4.0);
-                        let ap_label = if status.airplay_running {
-                            "⏹ Stop AirPlay Receiver"
-                        } else {
-                            "📡 Start AirPlay Receiver"
-                        };
-                        if ui.button(ap_label).clicked() {
-                            save_config(&self.config);
-                            self.session.toggle_airplay_receiver(&self.config);
-                        }
+                        ui.horizontal(|ui| {
+                            let ap_label = if status.airplay_running {
+                                "⏹ Stop AirPlay"
+                            } else {
+                                "📡 Start AirPlay"
+                            };
+                            if ui.button(ap_label).clicked() {
+                                save_config(&self.config);
+                                self.session.toggle_airplay_receiver(&self.config);
+                            }
+                            if ui
+                                .button("🛡 Allow Firewall")
+                                .on_hover_text(
+                                    "Add Windows Defender Firewall inbound rule for velomirror.exe (Private & Public Wi-Fi)",
+                                )
+                                .clicked()
+                            {
+                                self.toast_message = Some(self.session.allow_windows_firewall());
+                            }
+                        });
                         if status.airplay_running {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Live on :{} / :{} — Select '{}' in iPhone Control Center -> Screen Mirroring",
-                                    self.config.airplay_rtsp_port,
-                                    self.config.airplay_mirror_port,
-                                    self.config.airplay_name
-                                ))
-                                .color(Color32::from_rgb(56, 189, 248))
-                                .size(11.5),
-                            );
+                            if let Some((ips, ntp_port)) = self.session.airplay_endpoints() {
+                                let ip_list = if ips.is_empty() {
+                                    "auto".to_string()
+                                } else {
+                                    ips.join(", ")
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "LAN: {ip_list}\nPorts: RTSP :{} | Video :{} | NTP :{ntp_port}",
+                                        self.config.airplay_rtsp_port,
+                                        self.config.airplay_mirror_port,
+                                    ))
+                                    .color(Color32::from_rgb(56, 189, 248))
+                                    .size(11.5),
+                                );
+                            }
+                            let logs = self.session.airplay_logs();
+                            ui.collapsing(format!("AirPlay Log ({})", logs.len()), |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(120.0)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        for line in &logs {
+                                            ui.label(
+                                                RichText::new(line)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(Color32::from_rgb(203, 213, 225)),
+                                            );
+                                        }
+                                    });
+                            });
                         }
 
                         ui.add_space(8.0);
