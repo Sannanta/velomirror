@@ -1,0 +1,53 @@
+name: CI & Windows 10/11 Build
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-linux:
+    name: Test Workspace (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+      - name: Smoke-test CLI environment check
+        run: cargo run --bin velomirror -- --check-env
+
+  build-windows:
+    name: Build Windows 10/11 x64 (.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Windows workspace tests
+        run: cargo test --workspace
+      - name: Build optimized Windows release binary
+        run: cargo build --release --bin velomirror --target x86_64-pc-windows-msvc
+      - name: Package portable Windows zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/velomirror-windows-x64 | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/velomirror.exe dist/velomirror-windows-x64/
+          Copy-Item README.md dist/velomirror-windows-x64/
+          Copy-Item LICENSE dist/velomirror-windows-x64/
+          Compress-Archive -Path dist/velomirror-windows-x64/* -DestinationPath velomirror-windows-x64.zip
+      - name: Upload Windows 10/11 portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: velomirror-windows-x64
+          path: velomirror-windows-x64.zip
