@@ -1,0 +1,29 @@
+[package]
+name = "velomirror-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "velomirror"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+velomirror-android.workspace = true
+velomirror-core.workspace = true
+velomirror-ios-airplay.workspace = true
+velomirror-ios-usb.workspace = true
+velomirror-video.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
