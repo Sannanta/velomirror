@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/velomirror-core",
+    "crates/velomirror-video",
 ]
 
 [workspace.package]
