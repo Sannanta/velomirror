@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+scrcpy-server*.jar
+screenshots/

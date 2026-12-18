@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/velomirror-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Sannanta/velomirror"
+authors = ["VeloMirror Contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+bytes = "1.10"
+crossbeam-channel = "0.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+velomirror-core = { path = "crates/velomirror-core" }
+velomirror-video = { path = "crates/velomirror-video" }
+velomirror-android = { path = "crates/velomirror-android" }
+velomirror-ios-airplay = { path = "crates/velomirror-ios-airplay" }
+velomirror-ios-usb = { path = "crates/velomirror-ios-usb" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
