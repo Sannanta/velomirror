@@ -15,7 +15,10 @@ use velomirror_core::nal::{
 };
 use velomirror_core::{EncodedPacket, VideoCodec};
 
-/// AirPlay mirroring video stream packet types (128-byte header field at offset 4..6).
+/// AirPlay mirroring video stream packet types (header byte 4).
+///
+/// Note: byte 5 carries sub-flags (for example `0x00 0x10` = IDR keyframe, `0x00 0x00` = non-IDR frame),
+/// so matching MUST inspect byte 4 only — skipping `0x00 0x10` desynchronizes the continuous AES-128-CTR stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AirPlayPayloadType {
     /// Length-prefixed AVCC H.264/HEVC video access unit (AES-128-CTR encrypted).
@@ -26,16 +29,16 @@ pub enum AirPlayPayloadType {
     Heartbeat,
     /// Streaming info / performance report plist.
     StreamingInfo,
-    Unknown(u16),
+    Unknown(u8),
 }
 
-impl From<u16> for AirPlayPayloadType {
-    fn from(v: u16) -> Self {
+impl From<u8> for AirPlayPayloadType {
+    fn from(v: u8) -> Self {
         match v {
-            0 => Self::VideoFrame,
-            1 => Self::CodecConfig,
-            2 => Self::Heartbeat,
-            5 => Self::StreamingInfo,
+            0x00 => Self::VideoFrame,
+            0x01 => Self::CodecConfig,
+            0x02 => Self::Heartbeat,
+            0x05 => Self::StreamingInfo,
             other => Self::Unknown(other),
         }
     }
@@ -46,6 +49,8 @@ impl From<u16> for AirPlayPayloadType {
 pub struct AirPlayMirrorHeader {
     pub payload_size: u32,
     pub payload_type: AirPlayPayloadType,
+    pub payload_flags: u8,
+    pub payload_option: u16,
     pub ntp_timestamp: u64,
     pub width_source: f32,
     pub height_source: f32,
@@ -56,7 +61,9 @@ pub struct AirPlayMirrorHeader {
 /// Parses the fixed 128-byte little-endian AirPlay mirroring stream header.
 pub fn parse_mirror_packet_header(buf: &[u8; 128]) -> AirPlayMirrorHeader {
     let payload_size = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    let payload_type = AirPlayPayloadType::from(u16::from_le_bytes([buf[4], buf[5]]));
+    let payload_type = AirPlayPayloadType::from(buf[4]);
+    let payload_flags = buf[5];
+    let payload_option = u16::from_le_bytes([buf[6], buf[7]]);
     let ntp_timestamp = u64::from_le_bytes([
         buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
     ]);
@@ -68,6 +75,8 @@ pub fn parse_mirror_packet_header(buf: &[u8; 128]) -> AirPlayMirrorHeader {
     AirPlayMirrorHeader {
         payload_size,
         payload_type,
+        payload_flags,
+        payload_option,
         ntp_timestamp,
         width_source,
         height_source,
@@ -146,6 +155,7 @@ pub async fn handle_mirror_connection(
 ) -> Result<(), AirPlayError> {
     let mut header_buf = [0u8; 128];
     let mut nal_length_size = 4usize;
+    let mut pending_sps_pps: Option<Vec<u8>> = None;
     let mut frame_count: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
@@ -166,6 +176,9 @@ pub async fn handle_mirror_connection(
 
         match hdr.payload_type {
             AirPlayPayloadType::CodecConfig => {
+                if payload.is_empty() {
+                    continue;
+                }
                 let parsed = parse_avcc_config(&payload)?;
                 nal_length_size = parsed.nal_length_size;
                 let msg = format!(
@@ -174,6 +187,8 @@ pub async fn handle_mirror_connection(
                 );
                 info!("{msg}");
                 event_log.push(msg);
+
+                pending_sps_pps = Some(parsed.annex_b_sps_pps.clone());
 
                 let pkt = EncodedPacket {
                     codec: VideoCodec::H264,
@@ -188,23 +203,38 @@ pub async fn handle_mirror_connection(
                 }
             }
             AirPlayPayloadType::VideoFrame => {
+                if payload.is_empty() {
+                    continue;
+                }
                 if let Some(dec) = decryptor.as_mut() {
                     dec.decrypt_in_place(&mut payload);
                 }
-                let annex_b = match avcc_packet_to_annex_b(&payload, nal_length_size) {
+                let mut annex_b = match avcc_packet_to_annex_b(&payload, nal_length_size) {
                     Ok(buf) => buf,
                     Err(err) => {
                         warn!("AirPlay AVCC parse warning (frame #{frame_count}): {err}");
-                        if frame_count == 0 {
+                        if frame_count < 3 {
                             event_log.push(format!("Decryption/AVCC parse error: {err}"));
                         }
                         continue;
                     }
                 };
-                let is_keyframe = h264_contains_idr(&annex_b);
+                let is_keyframe = hdr.payload_flags == 0x10 || h264_contains_idr(&annex_b);
+
+                // Prepend pending SPS+PPS onto the immediately following IDR frame so decoders initialize atomically.
+                if let Some(sps_pps) = pending_sps_pps.take() {
+                    let mut combined = Vec::with_capacity(sps_pps.len() + annex_b.len());
+                    combined.extend_from_slice(&sps_pps);
+                    combined.extend_from_slice(&annex_b);
+                    annex_b = combined;
+                }
+
                 frame_count += 1;
                 if frame_count == 1 {
-                    event_log.push("First iOS video frame decrypted & sent to GPU!".into());
+                    event_log.push(format!(
+                        "First iOS video frame decrypted ({}B, keyframe={is_keyframe}) -> GPU!",
+                        annex_b.len()
+                    ));
                 }
 
                 let pkt = EncodedPacket {
@@ -221,7 +251,7 @@ pub async fn handle_mirror_connection(
             }
             AirPlayPayloadType::Heartbeat | AirPlayPayloadType::StreamingInfo => {}
             AirPlayPayloadType::Unknown(code) => {
-                debug!("Ignoring AirPlay mirroring packet type {code}");
+                debug!("Ignoring AirPlay mirroring packet type 0x{code:02x}");
             }
         }
     }
@@ -240,10 +270,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_128_byte_airplay_mirror_header() {
+    fn parses_128_byte_airplay_mirror_header_for_config_and_idr_keyframe() {
         let mut raw = [0u8; 128];
         raw[0..4].copy_from_slice(&2048u32.to_le_bytes());
-        raw[4..6].copy_from_slice(&1u16.to_le_bytes()); // CodecConfig
+        raw[4] = 0x01; // CodecConfig
+        raw[5] = 0x00;
         raw[16..20].copy_from_slice(&1179.0f32.to_le_bytes());
         raw[20..24].copy_from_slice(&2556.0f32.to_le_bytes());
         raw[56..60].copy_from_slice(&1179.0f32.to_le_bytes());
@@ -254,5 +285,14 @@ mod tests {
         assert_eq!(hdr.payload_type, AirPlayPayloadType::CodecConfig);
         assert_eq!(hdr.width_source as u32, 1179);
         assert_eq!(hdr.height_source as u32, 2556);
+
+        // IDR keyframe packet uses byte 4 = 0x00, byte 5 = 0x10 (must map to VideoFrame, not Unknown!)
+        let mut idr_raw = [0u8; 128];
+        idr_raw[0..4].copy_from_slice(&65536u32.to_le_bytes());
+        idr_raw[4] = 0x00;
+        idr_raw[5] = 0x10;
+        let idr_hdr = parse_mirror_packet_header(&idr_raw);
+        assert_eq!(idr_hdr.payload_type, AirPlayPayloadType::VideoFrame);
+        assert_eq!(idr_hdr.payload_flags, 0x10);
     }
 }
