@@ -31,7 +31,7 @@ impl Default for AirPlayAdvertiserConfig {
     }
 }
 
-/// Builds the `_airplay._tcp` TXT key-value pairs.
+/// Builds the `_airplay._tcp` TXT key-value pairs (no PIN/password required).
 pub fn airplay_txt_entries(
     identity: &AirPlayIdentity,
     config: &AirPlayAdvertiserConfig,
@@ -39,7 +39,8 @@ pub fn airplay_txt_entries(
     vec![
         ("deviceid".into(), identity.mac_address.clone()),
         ("features".into(), config.features_hex.clone()),
-        ("flags".into(), "0x84".into()),
+        ("flags".into(), "0x4".into()),
+        ("pw".into(), "false".into()),
         ("model".into(), config.model.clone()),
         ("pi".into(), identity.device_uuid.clone()),
         ("pk".into(), identity.public_key_hex()),
@@ -48,7 +49,7 @@ pub fn airplay_txt_entries(
     ]
 }
 
-/// Builds the `_raop._tcp` TXT key-value pairs.
+/// Builds the `_raop._tcp` TXT key-value pairs (no PIN/password required).
 pub fn raop_txt_entries(
     identity: &AirPlayIdentity,
     config: &AirPlayAdvertiserConfig,
@@ -62,6 +63,7 @@ pub fn raop_txt_entries(
         ("ft".into(), config.features_hex.clone()),
         ("md".into(), "0,1,2".into()),
         ("pk".into(), identity.public_key_hex()),
+        ("pw".into(), "false".into()),
         ("rhd".into(), "5.6.0.0".into()),
         ("sf".into(), "0x4".into()),
         ("sr".into(), "44100".into()),
